@@ -15,6 +15,28 @@ export const name = 'dsh-shipcheck'
 export const inject = ['webServer', 'tools']
 
 const LOOPBACKS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+/**
+ * The panel routes live on the host's webServer, so they do not inherit the
+ * /api browser-trust fence. Mirror it: the caller must be loopback, Host must
+ * name a loopback authority (defeats DNS rebinding), a cross-site browser
+ * request is refused outright, and an attached Origin must be this listener's
+ * own authority (defeats cross-site form/fetch POSTs that skip preflight).
+ */
+function isTrustedPanelRequest(req) {
+  if (!LOOPBACKS.has(req.socket?.remoteAddress ?? '')) return false
+  const headers = req.headers ?? {}
+  const host = headers.host
+  if (typeof host !== 'string' || host === '') return false
+  let hostUrl
+  try { hostUrl = new URL(`http://${host}`) } catch { return false }
+  if (!LOOPBACK_HOSTS.has(hostUrl.hostname)) return false
+  if (headers['sec-fetch-site'] === 'cross-site') return false
+  const origin = headers.origin
+  if (origin === undefined) return true
+  try { return new URL(origin).host === hostUrl.host } catch { return false }
+}
 
 function dshHome() {
   return process.env.DSH_HOME ?? join(homedir(), '.dsh')
@@ -334,15 +356,45 @@ export class ShipcheckRuntime {
     this.pilotModule = null
     this.store = store
     this.last = null
+    this.leases = 0
+  }
+
+  /**
+   * Borrow the session's browser for one top-level call and release it when
+   * the call settles. Nested calls (a matrix run driving run per route) share
+   * one browser; the pool is disposed only when the outermost lease ends, so
+   * concurrent callers never dispose each other's browser.
+   */
+  async withPilot(sessionKey, fn) {
+    this.pilotModule ??= await loadPilot()
+    this.pool ??= new this.pilotModule.PilotPool()
+    const pilot = this.pool.for(sessionKey)
+    this.leases += 1
+    try {
+      return await fn(pilot)
+    } finally {
+      await this.releasePilot()
+    }
+  }
+
+  /** Drop the idle pool: every browser this plugin started is stopped and its
+   * temporary profile released, on success and on failure alike. */
+  async releasePilot() {
+    this.leases = Math.max(0, this.leases - 1)
+    if (this.leases > 0 || this.pool === null) return
+    try { await this.pool.disposeAll() } catch {}
   }
 
   async run(args = {}, exec = {}) {
+    // Validate before borrowing a browser: a bad argument must never launch one.
+    if (!/^https?:\/\//.test(typeof args.url === 'string' ? args.url.trim() : '')) throw new Error('shipcheck: url must be an http(s) URL')
+    return this.withPilot(exec.agent?.session?.id ?? 'shipcheck', pilot => this.runWithPilot(pilot, args, exec))
+  }
+
+  async runWithPilot(pilot, args = {}, exec = {}) {
     const url = typeof args.url === 'string' ? args.url.trim() : ''
     if (!/^https?:\/\//.test(url)) throw new Error('shipcheck: url must be an http(s) URL')
     const nameValue = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : new URL(url).hostname
-    this.pilotModule ??= await loadPilot()
-    this.pool ??= new this.pilotModule.PilotPool()
-    const pilot = this.pool.for(exec.agent?.session?.id ?? 'shipcheck')
     const started = Date.now()
     let snapshot
     let page
@@ -395,12 +447,15 @@ export class ShipcheckRuntime {
   }
 
   async flow(args = {}, exec = {}) {
+    validHttpUrl(args.url, 'url')
+    normalizeFlowSteps(args.steps)
+    return this.withPilot(exec.agent?.session?.id ?? 'shipcheck', pilot => this.flowWithPilot(pilot, args, exec))
+  }
+
+  async flowWithPilot(pilot, args = {}, exec = {}) {
     const startUrl = validHttpUrl(args.url, 'url')
     const steps = normalizeFlowSteps(args.steps)
     const nameValue = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : `${new URL(startUrl).hostname}-flow`
-    this.pilotModule ??= await loadPilot()
-    this.pool ??= new this.pilotModule.PilotPool()
-    const pilot = this.pool.for(exec.agent?.session?.id ?? 'shipcheck')
     const started = Date.now()
     const flowSteps = [{ action: 'navigate', url: startUrl }, ...steps]
     const artifactDir = join(dshHome(), 'shipcheck', 'artifacts')
@@ -522,11 +577,14 @@ export class ShipcheckRuntime {
   }
 
   async matrix(args = {}, exec = {}) {
+    matrixUrls(args.urls)
+    return this.withPilot(exec.agent?.session?.id ?? 'shipcheck', pilot => this.matrixWithPilot(pilot, args, exec))
+  }
+
+  async matrixWithPilot(_pilot, args = {}, exec = {}) {
     const urls = matrixUrls(args.urls)
     const matrixName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : new URL(urls[0]).hostname
     const baselineRoot = typeof args.baseline === 'string' && args.baseline.trim() ? args.baseline.trim() : matrixName
-    this.pilotModule ??= await loadPilot()
-    this.pool ??= new this.pilotModule.PilotPool()
     const started = Date.now()
     const routes = []
 
@@ -624,6 +682,7 @@ export class ShipcheckRuntime {
   }
 
   async dispose() {
+    this.leases = 0
     if (this.pool !== null) await this.pool.disposeAll()
   }
 }
@@ -682,7 +741,7 @@ export function apply(ctx) {
     kind: 'prefix',
     path: '/dsh-shipcheck',
     handler: async (req, res) => {
-      if (!LOOPBACKS.has(req.socket.remoteAddress ?? '')) return sendJson(res, 403, { error: 'loopback only' })
+      if (!isTrustedPanelRequest(req)) return sendJson(res, 403, { error: 'loopback same-origin only' })
       const pathname = new URL(req.url ?? '/', 'http://x').pathname
       const suffix = pathname.slice('/dsh-shipcheck'.length) || '/'
       try {

@@ -23,12 +23,12 @@ function context() {
   }
 }
 
-async function request(route, url, remoteAddress, method = 'GET') {
+async function request(route, url, remoteAddress, { method = 'GET', headers = { host: '127.0.0.1:49766' } } = {}) {
   let status
-  let headers
+  let responseHeaders
   let body = ''
-  await route.handler({ url, method, socket: { remoteAddress } }, { writeHead(code, value) { status = code; headers = value }, end(value = '') { body += value } })
-  return { status, headers, body: JSON.parse(body) }
+  await route.handler({ url, method, headers, socket: { remoteAddress } }, { writeHead(code, value) { status = code; responseHeaders = value }, end(value = '') { body += value } })
+  return { status, headers: responseHeaders, body: JSON.parse(body) }
 }
 
 try {
@@ -54,7 +54,27 @@ try {
   const state = await request(registeredRoutes[0], '/dsh-shipcheck/state', '127.0.0.1')
   check('state route returns local JSON', state.status === 200 && Array.isArray(state.body.history))
   const remote = await request(registeredRoutes[0], '/dsh-shipcheck/state', '203.0.113.10')
-  check('route rejects remote callers', remote.status === 403 && remote.body.error === 'loopback only')
+  check('route rejects remote callers', remote.status === 403 && remote.body.error === 'loopback same-origin only')
+  const sameOrigin = await request(registeredRoutes[0], '/dsh-shipcheck/state', '127.0.0.1', {
+    headers: { host: '127.0.0.1:49766', origin: 'http://127.0.0.1:49766', 'sec-fetch-site': 'same-origin' },
+  })
+  check('route accepts the panel origin', sameOrigin.status === 200 && Array.isArray(sameOrigin.body.history))
+  const crossSite = await request(registeredRoutes[0], '/dsh-shipcheck/run', '127.0.0.1', {
+    method: 'POST',
+    headers: { host: '127.0.0.1:49766', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+  })
+  check('route refuses cross-site posts', crossSite.status === 403 && crossSite.body.error === 'loopback same-origin only')
+  const foreignOrigin = await request(registeredRoutes[0], '/dsh-shipcheck/run', '127.0.0.1', {
+    method: 'POST',
+    headers: { host: '127.0.0.1:49766', origin: 'https://evil.example', 'sec-fetch-site': 'same-site' },
+  })
+  check('route refuses a foreign origin', foreignOrigin.status === 403)
+  const reboundHost = await request(registeredRoutes[0], '/dsh-shipcheck/state', '127.0.0.1', {
+    headers: { host: 'evil.example:49766' },
+  })
+  check('route refuses a non-loopback Host', reboundHost.status === 403)
+  const noHost = await request(registeredRoutes[0], '/dsh-shipcheck/state', '127.0.0.1', { headers: {} })
+  check('route refuses a request without Host', noHost.status === 403)
 } finally {
   for (const effect of effects.reverse()) effect.dispose?.()
   if (previousHome === undefined) delete process.env.DSH_HOME
