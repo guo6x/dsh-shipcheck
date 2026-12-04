@@ -70,14 +70,16 @@ The plugin stores local evidence under `$DSH_HOME/shipcheck/`:
 
 ```text
 shipcheck/
-├── artifacts/       # screenshots
+├── artifacts/       # screenshots, pruned with the report window
 ├── baselines/       # explicit named baselines
 └── reports/         # recent JSON reports, capped at 100
 ```
 
-A matrix therefore uses up to 21 report entries for 20 routes: one aggregate report plus one report per route.
+A matrix therefore uses up to 21 report entries for 20 routes: one aggregate report plus one report per route. Screenshots follow the same window: a file is removed only when no retained report references it and it is older than ten minutes, so a concurrent run never loses the screenshot its report points at.
 
 No API key, cloud dashboard, embedding service, or automatic project write is required. `dsh-pilot` is a separate profile-level companion because DSH blocks GitHub repositories nested inside plugin dependencies; Shipcheck gives a clear error if it is missing.
+
+Shipcheck runs its **own short-lived browser** for the checks and stops it when the call ends, on success and on failure, releasing the temporary profile it used. It never attaches to, steers, or stops the interactive `dsh-pilot` cockpit session you may have open: a check cannot disturb what you are browsing, and a crashed check leaves no browser behind. Nested calls share one browser — a matrix keeps a single browser for all of its routes and stops it once, when the matrix call ends.
 
 ## Honest limits
 
@@ -85,6 +87,7 @@ No API key, cloud dashboard, embedding service, or automatic project write is re
 - The first release does not yet score the page with dsh-palate principles; it stores the evidence shape needed for that integration.
 - Runtime telemetry uses the browser's CDP events. If the companion browser does not expose that capability, Shipcheck reports an explicit warning instead of pretending the runtime is clean.
 - A passing automated run still needs human review for product semantics, content quality, and intentional exceptions.
+- The `/dsh-shipcheck/*` panel routes are loopback and same-origin only, mirroring the host's `/api` browser-trust fence: `Host` must name a loopback authority, a `sec-fetch-site: cross-site` request is refused, and an attached `Origin` must be the listener's own authority. The agent tools are unaffected, but the panel is not reachable through a remote or reverse-proxied deployment.
 
 ## Develop
 

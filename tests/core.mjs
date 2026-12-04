@@ -1,4 +1,5 @@
-import { mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdir, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ShipcheckStore } from '../src/store.js'
@@ -72,10 +73,11 @@ const fakePilot = {
     return { ok: true, value: { h1: broken ? [] : [success ? 'Checkout complete' : 'Release ready'], h2_count: 0, images: 0, images_missing_alt: [], unlabeled_controls: [], links_missing_name: [], horizontal_overflow: false, viewport: { width: 1280, height: 720, scroll_width: 1280 }, resource_count: 0, resource_urls: [], selectors: broken ? [] : ['main'] } }
   },
 }
+let disposeCalls = 0
 matrixRuntime.pilotModule = {
   PilotPool: class {
     for() { return fakePilot }
-    async disposeAll() {}
+    async disposeAll() { disposeCalls += 1 }
   },
   async saveScreenshot(_pilot, path) { return { path } },
 }
@@ -84,6 +86,7 @@ check('matrix: aggregates independent route results', matrix.kind === 'matrix' &
 check('matrix: preserves route reports, screenshots, and namespaced baselines', matrix.evidence.routes.every(route => typeof route.report_id === 'string' && typeof route.screenshot_path === 'string' && route.baseline.startsWith('checkout/')) && new Set(matrix.evidence.routes.map(route => route.baseline)).size === 2)
 check('matrix: flattened checks retain route evidence', matrix.checks.some(check => check.id.startsWith('route:01-') && check.evidence.report_id) && matrix.checks.some(check => check.status === 'fail' && check.evidence.route.includes('broken')))
 check('matrix: saves child reports plus aggregate history', (await matrixRuntime.history(10)).length === 3)
+check('matrix: keeps one browser for every route and disposes it once', disposeCalls === 1)
 const flow = await matrixRuntime.flow({
   url: 'http://127.0.0.1:3000/',
   name: 'checkout-flow',
@@ -98,6 +101,34 @@ const flowJson = JSON.stringify(flow)
 check('flow: executes a successful user journey', flow.kind === 'flow' && flow.status === 'passed' && flow.evidence.flow.requested_steps === 4 && flow.evidence.flow.executed_steps === 4)
 check('flow: captures every step and redacts field values', flow.evidence.steps.every(step => typeof step.screenshot_path === 'string') && flow.evidence.steps[1].input.fields[0].value === '[redacted]' && !flowJson.includes('secret@example.com'))
 check('flow: stores final-page acceptance evidence', flow.evidence.final.body_text.includes('Checkout complete') && flow.checks.some(check => check.id === 'flow.step:3' && check.status === 'pass'))
+check('flow: disposes the browser when the call ends', disposeCalls === 2)
+
+const failingDir = mkdtempSync(join(tmpdir(), 'dsh-shipcheck-fail-'))
+const failingRuntime = new ShipcheckRuntime({ store: new ShipcheckStore(failingDir) })
+let failingDisposals = 0
+failingRuntime.pilotModule = {
+  PilotPool: class {
+    for() { return { ...fakePilot, async navigate() { throw new Error('browser exploded') } } }
+    async disposeAll() { failingDisposals += 1 }
+  },
+  async saveScreenshot(_pilot, path) { return { path } },
+}
+const failingReport = await failingRuntime.run({ url: 'http://127.0.0.1:3000/' })
+check('runtime: a failed run still disposes its browser', failingReport.status === 'failed' && failingDisposals === 1)
+
+const retentionDir = mkdtempSync(join(tmpdir(), 'dsh-shipcheck-retention-'))
+const retentionNow = Date.now()
+const retentionStore = new ShipcheckStore(retentionDir, { now: () => retentionNow })
+await retentionStore.init()
+const artifacts = join(retentionDir, 'artifacts')
+await mkdir(artifacts, { recursive: true })
+await writeFile(join(artifacts, 'kept.png'), 'kept')
+await writeFile(join(artifacts, 'orphan-old.png'), 'old')
+await writeFile(join(artifacts, 'orphan-new.png'), 'new')
+utimesSync(join(artifacts, 'orphan-old.png'), new Date(retentionNow - 3600000), new Date(retentionNow - 3600000))
+await retentionStore.saveReport({ name: 'retention', status: 'passed', evidence: { screenshot_path: join(artifacts, 'kept.png') } })
+const remaining = (await readdir(artifacts)).sort()
+check('store: prunes unreferenced artifacts and keeps report evidence', remaining.includes('kept.png') && remaining.includes('orphan-new.png') && !remaining.includes('orphan-old.png'))
 await matrixRuntime.dispose()
 
 console.log(`\n${failed === 0 ? 'ALL PASS' : `${failed} FAILURES`}`)

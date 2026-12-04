@@ -2,6 +2,15 @@
 
 All notable changes to dsh-shipcheck.
 
+## [0.4.2] - 2026-12-04
+
+### Fixed
+
+- Stop the check's own browser when `shipcheck_run`, `shipcheck_flow`, or `shipcheck_matrix` ends — success or failure — and release the temporary profile it used. A matrix keeps one browser for all routes and stops it once. The short-lived check browser never attaches to the interactive `dsh-pilot` cockpit session.
+- Harden the `/dsh-shipcheck/*` panel routes with the host's browser-trust fence: `Host` must be a loopback authority, `sec-fetch-site: cross-site` is refused, and an attached `Origin` must be the listener's own authority. A cross-site form POST could previously trigger a real browser run and write a report.
+- Prune screenshots with the retained report window instead of growing `artifacts/` forever; files newer than ten minutes are never removed so a concurrent run cannot lose its screenshot.
+- Validate tool arguments before borrowing a browser, so a malformed URL or an empty route/step list never launches one.
+
 ## [0.4.1] - 2026-08-26
 
 ### Fixed
