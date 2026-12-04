@@ -5,17 +5,28 @@ on:
     branches: [master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  smoke:
-    runs-on: windows-latest
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
       - name: Install pnpm
-        run: npm install -g pnpm@11
+        run: npm install -g pnpm@11.28.5
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Build, test, and inspect release package
+      - name: Build, contracts, retention and package checks
         run: pnpm test
+      - name: Verify committed Git-install bundles are current
+        run: git diff --exit-code -- lib

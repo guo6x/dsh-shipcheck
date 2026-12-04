@@ -4,7 +4,15 @@ All notable changes to dsh-shipcheck.
 
 ## [0.4.2] - 2026-12-04
 
+### Security
+
+- Require application/json for every HTTP mutation before reading bodies or dispatching browser work. Reject markerless, missing-content-type and same-origin text/plain writes with 415, while preserving native JSON clients.
+
 ### Fixed
+
+- Queue whole journeys by agent session while preserving concurrency across sessions; pass the DSH execution context through tools. Reject new/queued work during shutdown.
+- Surface browser-stop errors and pending profile cleanup instead of silently reporting successful teardown.
+- Protect long-running in-process evidence writers, retained baseline screenshots and unreadable metadata during artifact pruning; use the configured store and unique screenshot filenames.
 
 - Stop the check's own browser when `shipcheck_run`, `shipcheck_flow`, or `shipcheck_matrix` ends — success or failure — and release the temporary profile it used. A matrix keeps one browser for all routes and stops it once. The short-lived check browser never attaches to the interactive `dsh-pilot` cockpit session.
 - Harden the `/dsh-shipcheck/*` panel routes with the host's browser-trust fence: `Host` must be a loopback authority, `sec-fetch-site: cross-site` is refused, and an attached `Origin` must be the listener's own authority. A cross-site form POST could previously trigger a real browser run and write a report.

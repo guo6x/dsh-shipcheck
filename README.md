@@ -37,14 +37,16 @@ Every failure includes concrete evidence. A baseline is only written by the expl
 
 The Web panel adds the same local-first flow: choose **单页**, **多路由**, or **流程**, then inspect the status, failed checks, screenshots, and recent history.
 
-## Install and run in 90 seconds
+## Install and first check
+
+Install the GitHub sources, **Pilot first**, into the profile you actually run. The unscoped npm `dsh-pilot` is a different project. The commands below are for a CLI web profile; desktop users should use the active desktop profile’s own plugin installer.
 
 ```sh
-dsh plugin --profile web add github:guo6x/dsh-pilot
-dsh plugin --profile web add github:guo6x/dsh-shipcheck
+dsh plugin --profile web add "github:guo6x/dsh-pilot#v0.7.4"
+dsh plugin --profile web add "github:guo6x/dsh-shipcheck#v0.4.2"
 ```
 
-Restart `dsh web`, open the `🚢` button in the sidebar, and paste a local URL such as `http://127.0.0.1:3000`.
+Reload/restart the **active DSH host**, refresh its GUI and start a new chat. Open the `🚢` panel with an authorized local URL such as `http://127.0.0.1:3000`. The icon only proves that the client loaded; verify a real tool result, screenshot and cleanup too.
 
 For an agent-driven run, ask:
 
@@ -64,7 +66,7 @@ For a real user journey, ask:
 
 > Run `shipcheck_flow` from `http://127.0.0.1:3000/login` as `checkout-login`. Fill the Email and Password fields, click `#submit`, wait for the URL to include `/dashboard`, assert that `Logged in` is visible, and tell me whether the journey passed. Do not modify files.
 
-The flow tool accepts up to 30 ordered steps (`navigate`, `click`, `fill`, `press`, `wait`, `wait_for`, and `assert`). It captures evidence after every step and stops at the first failure. Filled values are used in the live browser but are replaced with `[redacted]` in the saved report. Clicking a submit button can still change the inspected application's state, so only provide explicit steps for an environment where that action is authorized.
+The flow accepts up to 30 ordered steps (`navigate`, `click`, `fill`, `press`, `wait`, `wait_for`, `assert`), captures each step and stops at the first failure. Saved **fill arguments** use `[redacted]`; this is not full-page anonymization: screenshots, visible DOM content, URLs and application responses can still contain private data. Only inspect authorized environments and provide explicit steps before submitting external data.
 
 The plugin stores local evidence under `$DSH_HOME/shipcheck/`:
 
@@ -75,11 +77,15 @@ shipcheck/
 └── reports/         # recent JSON reports, capped at 100
 ```
 
-A matrix therefore uses up to 21 report entries for 20 routes: one aggregate report plus one report per route. Screenshots follow the same window: a file is removed only when no retained report references it and it is older than ten minutes, so a concurrent run never loses the screenshot its report points at.
+A 20-route matrix uses up to 21 report entries: one aggregate plus one per route. Artifact pruning waits for active in-process journeys to finish; it then removes only files older than ten minutes that no retained report **or baseline** references. Unreadable metadata makes pruning conservative. The latest-100 report window still applies; export evidence you need to retain indefinitely.
 
 No API key, cloud dashboard, embedding service, or automatic project write is required. `dsh-pilot` is a separate profile-level companion because DSH blocks GitHub repositories nested inside plugin dependencies; Shipcheck gives a clear error if it is missing.
 
-Shipcheck runs its **own short-lived browser** for the checks and stops it when the call ends, on success and on failure, releasing the temporary profile it used. It never attaches to, steers, or stops the interactive `dsh-pilot` cockpit session you may have open: a check cannot disturb what you are browsing, and a crashed check leaves no browser behind. Nested calls share one browser — a matrix keeps a single browser for all of its routes and stops it once, when the matrix call ends.
+Shipcheck uses its **own short-lived browser pool**, independent of the interactive Pilot cockpit. Whole journeys in the same agent session are queued; different sessions may overlap. When the last overlapping journey finishes, the pool is stopped and its temporary profiles are released. A matrix reuses one browser for its routes. Real stop failures or pending profile removal are surfaced, not reported as completed teardown; a hard-killed host can still require manual recovery. It never attaches to or stops your personal browser or the separate Pilot cockpit.
+
+## Upgrade and uninstall
+
+Upgrade from the same GitHub source/tag, reload the host, then verify `dsh plugin --profile web list dsh-shipcheck` (or the desktop installer’s active-profile version). Let active checks finish before removing Shipcheck from the same profile with `dsh plugin --profile web remove dsh-shipcheck`, then reload. Remove Pilot only if nothing else uses it. Baselines/reports/screenshots are intentionally retained: uninstall is not permission to erase your evidence.
 
 ## Honest limits
 
