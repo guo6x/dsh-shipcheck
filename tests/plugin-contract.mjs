@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -23,12 +25,27 @@ function context() {
   }
 }
 
-async function request(route, url, remoteAddress, { method = 'GET', headers = { host: '127.0.0.1:49766' } } = {}) {
+async function request(route, url, remoteAddress, { method = 'GET', headers = { host: '127.0.0.1:49766' }, body } = {}) {
   let status
   let responseHeaders
-  let body = ''
-  await route.handler({ url, method, headers, socket: { remoteAddress } }, { writeHead(code, value) { status = code; responseHeaders = value }, end(value = '') { body += value } })
-  return { status, headers: responseHeaders, body: JSON.parse(body) }
+  let responseBody = ''
+  let incoming
+  if (body === undefined) {
+    incoming = { url, method, headers, socket: { remoteAddress } }
+  } else {
+    incoming = new EventEmitter()
+    incoming.url = url
+    incoming.method = method
+    incoming.headers = headers
+    incoming.socket = { remoteAddress }
+    incoming.destroy = () => {}
+    process.nextTick(() => {
+      if (body.length > 0) incoming.emit('data', Buffer.from(body))
+      incoming.emit('end')
+    })
+  }
+  await route.handler(incoming, { writeHead(code, value) { status = code; responseHeaders = value }, end(value = '') { responseBody += value } })
+  return { status, headers: responseHeaders, body: JSON.parse(responseBody) }
 }
 
 try {
@@ -47,6 +64,16 @@ try {
   check('registers loopback prefix route', registeredRoutes.length === 1 && registeredRoutes[0].path === '/dsh-shipcheck')
   const history = await registeredTools.get('shipcheck_history').execute({ limit: 12 })
   check('history tool starts empty and is safe', Array.isArray(history) && history.length === 0)
+  const contextMarker = { agent: { session: { id: 'independent-agent' } } }
+  for (const method of ['run', 'matrix', 'flow', 'baseline']) {
+    const original = ShipcheckRuntime.prototype[method]
+    let received
+    try {
+      ShipcheckRuntime.prototype[method] = async (_args, exec) => { received = exec; return {} }
+      await registeredTools.get('shipcheck_' + method).execute({}, contextMarker)
+      check(method + ' forwards the agent execution context for session isolation', received === contextMarker)
+    } finally { ShipcheckRuntime.prototype[method] = original }
+  }
   const runtime = new ShipcheckRuntime()
   await assert.rejects(runtime.run({ url: 'http://127.0.0.1:1/' }), /dsh-pilot is required/)
   await runtime.dispose()
@@ -75,10 +102,42 @@ try {
   check('route refuses a non-loopback Host', reboundHost.status === 403)
   const noHost = await request(registeredRoutes[0], '/dsh-shipcheck/state', '127.0.0.1', { headers: {} })
   check('route refuses a request without Host', noHost.status === 403)
+  const jsonWrites = { calls: 0 }
+  const originalRun = ShipcheckRuntime.prototype.run
+  ShipcheckRuntime.prototype.run = async () => { jsonWrites.calls += 1; return { id: 'stub-report' } }
+  try {
+    const plain = await request(registeredRoutes[0], '/dsh-shipcheck/run', '127.0.0.1', {
+      method: 'POST',
+      headers: { host: '127.0.0.1:49766', 'content-type': 'text/plain' },
+      body: '{"url":"http://127.0.0.1:1/"}',
+    })
+    check('a markerless text/plain write is refused before dispatch', plain.status === 415 && jsonWrites.calls === 0)
+    const missingType = await request(registeredRoutes[0], '/dsh-shipcheck/run', '127.0.0.1', {
+      method: 'POST',
+      headers: { host: '127.0.0.1:49766' },
+      body: '{"url":"http://127.0.0.1:1/"}',
+    })
+    check('a write without a content type is refused before dispatch', missingType.status === 415 && jsonWrites.calls === 0)
+    const sameOriginText = await request(registeredRoutes[0], '/dsh-shipcheck/run', '127.0.0.1', {
+      method: 'POST',
+      headers: { host: '127.0.0.1:49766', origin: 'http://127.0.0.1:49766', 'sec-fetch-site': 'same-origin', 'content-type': 'text/plain' },
+      body: '{"url":"http://127.0.0.1:1/"}',
+    })
+    check('same-origin text/plain is refused before dispatch', sameOriginText.status === 415 && jsonWrites.calls === 0)
+    const json = await request(registeredRoutes[0], '/dsh-shipcheck/run', '127.0.0.1', {
+      method: 'POST',
+      headers: { host: '127.0.0.1:49766', origin: 'http://127.0.0.1:49766', 'sec-fetch-site': 'same-origin', 'content-type': 'application/json; charset=utf-8' },
+      body: '{"url":"http://127.0.0.1:1/"}',
+    })
+    check('a same-origin JSON write still dispatches', json.status === 200 && jsonWrites.calls === 1 && json.body.id === 'stub-report')
+  } finally {
+    ShipcheckRuntime.prototype.run = originalRun
+  }
 } finally {
-  for (const effect of effects.reverse()) effect.dispose?.()
+  for (const effect of effects.reverse()) await effect.dispose?.()
   if (previousHome === undefined) delete process.env.DSH_HOME
   else process.env.DSH_HOME = previousHome
+  await rm(home, { recursive: true, force: true })
 }
 check('registrations dispose cleanly', registeredTools.size === 0 && registeredRoutes.length === 0)
 console.log('\nALL PASS')

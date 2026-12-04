@@ -14,7 +14,7 @@ function collectScreenshotNames(value, names) {
     return
   }
   for (const [key, child] of Object.entries(value)) {
-    if (key === 'screenshot_path' && typeof child === 'string' && child !== '') names.add(basename(child))
+    if (key === 'screenshot_path' && typeof child === 'string' && child !== '') names.add(basename(child.replaceAll('\\', '/')))
     else collectScreenshotNames(child, names)
   }
 }
@@ -26,6 +26,7 @@ export class ShipcheckStore {
     this.baselinesDir = join(dir, 'baselines')
     this.reportsDir = join(dir, 'reports')
     this.artifactsDir = join(dir, 'artifacts')
+    this.artifactWriters = 0
   }
 
   async init() {
@@ -69,19 +70,41 @@ export class ShipcheckStore {
    * window, so a report never points at a deleted screenshot.
    * @returns the number of removed artifact files.
    */
+  /** Defer pruning until all in-process journeys have saved their evidence. */
+  holdArtifacts() {
+    this.artifactWriters += 1
+    let released = false
+    return async () => {
+      if (released) return
+      released = true
+      this.artifactWriters -= 1
+      if (this.artifactWriters === 0) await this.pruneArtifacts()
+    }
+  }
+
   async pruneArtifacts() {
+    if (this.artifactWriters > 0) return 0
     let names
     try { names = await readdir(this.artifactsDir) } catch { return 0 }
     if (names.length === 0) return 0
     const keep = new Set()
-    let reports = []
-    try { reports = (await readdir(this.reportsDir)).filter(name => name.endsWith('.json')) } catch {}
-    for (const name of reports) {
-      try { collectScreenshotNames(JSON.parse(await readFile(join(this.reportsDir, name), 'utf8')), keep) } catch {}
+    for (const dir of [this.reportsDir, this.baselinesDir]) {
+      let records
+      try { records = await readdir(dir) } catch (error) {
+        if (error.code === 'ENOENT') continue
+        return 0
+      }
+      for (const name of records.filter(value => value.endsWith('.json'))) {
+        try { collectScreenshotNames(JSON.parse(await readFile(join(dir, name), 'utf8')), keep) } catch {
+          // A concurrent/partially written or damaged record may own old images.
+          return 0
+        }
+      }
     }
     const cutoff = this.now() - ARTIFACT_GRACE_MS
     let removed = 0
     for (const name of names) {
+      if (this.artifactWriters > 0) return removed
       if (keep.has(name)) continue
       const path = join(this.artifactsDir, name)
       try {

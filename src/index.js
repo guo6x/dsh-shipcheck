@@ -6,6 +6,7 @@
  * reports. It deliberately does not auto-fix pages or send external requests.
  */
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { mkdir } from 'node:fs/promises'
 import { buildEvidence, evaluateChecks, pageInspectionExpression, renderCheckSummary } from './checks.js'
@@ -357,32 +358,42 @@ export class ShipcheckRuntime {
     this.store = store
     this.last = null
     this.leases = 0
+    this.sessionQueues = new Map()
+    this.closing = false
   }
 
-  /**
-   * Borrow the session's browser for one top-level call and release it when
-   * the call settles. Nested calls (a matrix run driving run per route) share
-   * one browser; the pool is disposed only when the outermost lease ends, so
-   * concurrent callers never dispose each other's browser.
-   */
+  /** Whole journeys are serialized per session; different sessions may overlap. */
   async withPilot(sessionKey, fn) {
-    this.pilotModule ??= await loadPilot()
-    this.pool ??= new this.pilotModule.PilotPool()
-    const pilot = this.pool.for(sessionKey)
-    this.leases += 1
-    try {
-      return await fn(pilot)
-    } finally {
-      await this.releasePilot()
-    }
+    if (this.closing) throw new Error('shipcheck: runtime is disposed or closing')
+    const previous = this.sessionQueues.get(sessionKey) ?? Promise.resolve()
+    const operation = previous.catch(() => {}).then(async () => {
+      if (this.closing) throw new Error('shipcheck: runtime is disposed or closing')
+      this.pilotModule ??= await loadPilot()
+      this.pool ??= new this.pilotModule.PilotPool()
+      const pilot = this.pool.for(sessionKey)
+      const releaseArtifacts = this.store.holdArtifacts?.()
+      this.leases += 1
+      const failures = []
+      let value
+      try { value = await fn(pilot) } catch (error) { failures.push(error) }
+      try { await this.releasePilot() } catch (error) { failures.push(error) }
+      try { await releaseArtifacts?.() } catch (error) { failures.push(error) }
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, 'shipcheck: execution and cleanup failed')
+      return value
+    })
+    this.sessionQueues.set(sessionKey, operation)
+    const settled = () => { if (this.sessionQueues.get(sessionKey) === operation) this.sessionQueues.delete(sessionKey) }
+    // Observe both outcomes without creating a detached rejecting finally().
+    operation.then(settled, settled)
+    return operation
   }
 
-  /** Drop the idle pool: every browser this plugin started is stopped and its
-   * temporary profile released, on success and on failure alike. */
   async releasePilot() {
     this.leases = Math.max(0, this.leases - 1)
     if (this.leases > 0 || this.pool === null) return
-    try { await this.pool.disposeAll() } catch {}
+    const cleanup = await this.pool.disposeAll()
+    if (cleanup?.cleanupPending) throw new Error('shipcheck: browser stopped but profile cleanup is pending; retry cleanup before declaring teardown complete')
   }
 
   async run(args = {}, exec = {}) {
@@ -413,9 +424,9 @@ export class ShipcheckRuntime {
       const inspected = await pilot.withOp(() => pilot.evalJs(pageInspectionExpression()))
       if (!inspected.ok) throw new Error(inspected.error ?? 'page inspection failed')
       page = inspected.value
-      const artifactDir = join(dshHome(), 'shipcheck', 'artifacts')
+      const artifactDir = this.store.artifactsDir
       await mkdir(artifactDir, { recursive: true })
-      const shot = await this.pilotModule.saveScreenshot(pilot, join(artifactDir, `${Date.now()}-${nameValue.replace(/[^a-z0-9_-]+/gi, '-').slice(0, 48)}.png`))
+      const shot = await this.pilotModule.saveScreenshot(pilot, join(artifactDir, `${Date.now()}-${randomUUID()}-${nameValue.replace(/[^a-z0-9_-]+/gi, '-').slice(0, 48)}.png`))
       screenshotPath = shot.path
     } catch (error) {
       navigationError = String(error.message ?? error)
@@ -458,7 +469,7 @@ export class ShipcheckRuntime {
     const nameValue = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : `${new URL(startUrl).hostname}-flow`
     const started = Date.now()
     const flowSteps = [{ action: 'navigate', url: startUrl }, ...steps]
-    const artifactDir = join(dshHome(), 'shipcheck', 'artifacts')
+    const artifactDir = this.store.artifactsDir
     const flowSlug = nameValue.replace(/[^a-z0-9_-]+/gi, '-').slice(0, 48) || 'flow'
     let telemetry = { telemetry_available: false, console_errors: [], console_warnings: [], exceptions: [], network_failures: [] }
     let stopTelemetry = () => {}
@@ -481,7 +492,7 @@ export class ShipcheckRuntime {
       let screenshotError = null
       try {
         await mkdir(artifactDir, { recursive: true })
-        const shot = await this.pilotModule.saveScreenshot(pilot, join(artifactDir, `${Date.now()}-${flowSlug}-step-${String(index).padStart(2, '0')}.png`))
+        const shot = await this.pilotModule.saveScreenshot(pilot, join(artifactDir, `${Date.now()}-${randomUUID()}-${flowSlug}-step-${String(index).padStart(2, '0')}.png`))
         screenshotPath = shot.path
       } catch (error) {
         screenshotError = String(error?.message ?? error)
@@ -594,7 +605,7 @@ export class ShipcheckRuntime {
       const routeName = `${matrixName}/${route}`
       const routeBaseline = `${baselineRoot}/${route}`
       try {
-        const report = await this.run({
+        const report = await this.runWithPilot(_pilot, {
           ...args,
           url,
           name: routeName,
@@ -682,8 +693,12 @@ export class ShipcheckRuntime {
   }
 
   async dispose() {
-    this.leases = 0
-    if (this.pool !== null) await this.pool.disposeAll()
+    this.closing = true
+    await Promise.allSettled([...this.sessionQueues.values()])
+    if (this.pool !== null) {
+      const cleanup = await this.pool.disposeAll()
+      if (cleanup?.cleanupPending) throw new Error('shipcheck: profile cleanup is pending during shutdown')
+    }
   }
 }
 
@@ -708,7 +723,7 @@ export function apply(ctx) {
         required_text: strings('Optional visible strings that must be present.'),
         forbidden_text: strings('Optional visible strings that must be absent.'),
         required_selectors: strings('Optional CSS selectors that must exist.'),
-      }, ['url']), args => runtime.run(args), value => `${renderCheckSummary(value)}\nReport: ${value.id}\nScreenshot: ${value.evidence.screenshot_path}\n${value.checks.filter(check => check.status !== 'pass').slice(0, 8).map(check => `[${check.status}] ${check.message}`).join('\n')}`),
+      }, ['url']), (args, exec) => runtime.run(args, exec), value => `${renderCheckSummary(value)}\nReport: ${value.id}\nScreenshot: ${value.evidence.screenshot_path}\n${value.checks.filter(check => check.status !== 'pass').slice(0, 8).map(check => `[${check.status}] ${check.message}`).join('\n')}`),
       define('shipcheck_matrix', 'Run the same evidence-first release checks across 1-20 URLs in a real browser. Each route gets its own screenshot, JSON report, and namespaced baseline; the returned matrix report shows the overall gate and every route failure with evidence.', object({
         urls: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' }, description: 'One to twenty full http(s) URLs to inspect in order.' },
         name: string('Optional matrix name; defaults to the first URL hostname.'),
@@ -717,7 +732,7 @@ export function apply(ctx) {
         required_text: strings('Optional visible strings that must be present on every route.'),
         forbidden_text: strings('Optional visible strings that must be absent on every route.'),
         required_selectors: strings('Optional CSS selectors that must exist on every route.'),
-      }, ['urls']), args => runtime.matrix(args), renderMatrixSummary),
+      }, ['urls']), (args, exec) => runtime.matrix(args, exec), renderMatrixSummary),
       define('shipcheck_flow', 'Execute a bounded user journey in a real browser: navigate, click, fill, press, wait for conditions, and assert outcomes. Captures a screenshot and redacted step evidence after every action, records browser runtime failures across the journey, and saves one reproducible flow report. It never submits external data unless the supplied steps explicitly do so.', object({
         url: string('Starting full http(s) URL.'),
         name: string('Optional flow name; defaults to the starting hostname plus -flow.'),
@@ -725,12 +740,12 @@ export function apply(ctx) {
         required_text: strings('Optional visible strings that must be present on the final page.'),
         forbidden_text: strings('Optional visible strings that must be absent on the final page.'),
         required_selectors: strings('Optional CSS selectors that must exist on the final page.'),
-      }, ['url', 'steps']), args => runtime.flow(args), renderFlowSummary),
+      }, ['url', 'steps']), (args, exec) => runtime.flow(args, exec), renderFlowSummary),
       define('shipcheck_baseline', 'Capture a reviewed page as a named shipcheck baseline. Future shipcheck_run calls compare structural evidence and report regressions; this is an explicit write and never modifies the inspected page.', object({
         url: string('Full http(s) URL to inspect.'),
         name: string('Stable project/baseline name.'),
         wait_ms: { type: 'number', description: 'Optional settle time from 0 to 30000 ms.' },
-      }, ['url', 'name']), args => runtime.baseline(args), value => `Baseline saved: ${value.name}\nInitial run: ${value.report_id} (${value.status})`),
+      }, ['url', 'name']), (args, exec) => runtime.baseline(args, exec), value => `Baseline saved: ${value.name}\nInitial run: ${value.report_id} (${value.status})`),
       define('shipcheck_history', 'List recent shipcheck reports with their pass/fail summary and evidence paths.', object({ limit: { type: 'number', description: 'Number of recent reports, 1-50; default 12.' } }), args => runtime.history(args.limit), value => value.length ? value.map(renderHistoryLine).join('\n') : 'No shipcheck reports yet.'),
     ]
     for (const def of defs) ctx.effect(() => tools.register(def), `dsh-shipcheck: tool ${def.name}`)
@@ -742,6 +757,15 @@ export function apply(ctx) {
     path: '/dsh-shipcheck',
     handler: async (req, res) => {
       if (!isTrustedPanelRequest(req)) return sendJson(res, 403, { error: 'loopback same-origin only' })
+      // Writes must declare JSON. A cross-site form can send text/plain without
+      // a preflight, and the body parser would happily read it, so the content
+      // type is part of the boundary rather than a convenience check.
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+        const type = req.headers?.['content-type']
+        if (typeof type !== 'string' || type.split(';')[0].trim().toLowerCase() !== 'application/json') {
+          return sendJson(res, 415, { error: 'content-type application/json required' })
+        }
+      }
       const pathname = new URL(req.url ?? '/', 'http://x').pathname
       const suffix = pathname.slice('/dsh-shipcheck'.length) || '/'
       try {
@@ -755,5 +779,5 @@ export function apply(ctx) {
       } catch (error) { return sendJson(res, 400, { error: String(error.message ?? error) }) }
     },
   }), 'dsh-shipcheck: web routes')
-  ctx.effect(() => () => runtime.dispose(), 'dsh-shipcheck: runtime cleanup')
+  ctx.effect(() => () => runtime.dispose().catch(error => console.error('shipcheck: shutdown cleanup failed', error)), 'dsh-shipcheck: runtime cleanup')
 }

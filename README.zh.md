@@ -37,14 +37,16 @@
 
 Web 面板提供同样的本地闭环：侧边栏点 `🚢`，选择“单页”“多路由”或“流程”，查看状态、失败证据、截图路径和历史记录。
 
-## 90 秒安装体验
+## 安装与首次验收
+
+从 GitHub 来源安装，**先 Pilot、后 Shipcheck**，并安装到当前实际运行的 profile。npm 上不带作用域的 `dsh-pilot` 属于另一个项目。下面命令用于独立 CLI 的 web profile；桌面版请使用当前桌面 profile 的插件安装入口。
 
 ```sh
-dsh plugin --profile web add github:guo6x/dsh-pilot
-dsh plugin --profile web add github:guo6x/dsh-shipcheck
+dsh plugin --profile web add "github:guo6x/dsh-pilot#v0.7.4"
+dsh plugin --profile web add "github:guo6x/dsh-shipcheck#v0.4.2"
 ```
 
-重启 `dsh web`，打开侧边栏的 `🚢` 按钮，输入 `http://127.0.0.1:3000` 之类的本地地址。
+重新加载／重启**当前 DSH 宿主**，刷新 GUI 并新开对话。打开 `🚢` 面板，输入已获授权的本地地址，如 `http://127.0.0.1:3000`。只有图标不等于宿主已激活，还要核对真实工具结果、截图和清理。
 
 也可以让 agent 执行：
 
@@ -64,7 +66,7 @@ dsh plugin --profile web add github:guo6x/dsh-shipcheck
 
 > 从 `http://127.0.0.1:3000/login` 开始，用 `shipcheck_flow` 执行 `checkout-login` 流程：填写 Email 和 Password，点击 `#submit`，等待 URL 包含 `/dashboard`，断言页面出现“Logged in”，最后告诉我流程是否通过。不要修改文件。
 
-流程最多支持 30 个有序步骤：`navigate`、`click`、`fill`、`press`、`wait`、`wait_for` 和 `assert`。每一步都会截图，失败后立即停止。填入的值只用于当前浏览器，保存到报告时会替换成 `[redacted]`。如果步骤点击提交按钮，仍可能改变被测应用状态，因此只对已获授权的环境提供明确提交步骤。
+流程最多 30 个有序步骤（`navigate`、`click`、`fill`、`press`、`wait`、`wait_for`、`assert`），每步截图、首次失败即停止。保存的 **fill 参数**替换为 `[redacted]`，但这不是整页匿名化：截图、可见 DOM、URL 和应用响应仍可能含私人信息。只检查获授权环境，向外部提交数据必须提供明确步骤。
 
 证据默认保存在 `$DSH_HOME/shipcheck/`：
 
@@ -75,11 +77,15 @@ shipcheck/
 └── reports/         # 最近 JSON 报告，最多保留 100 条
 ```
 
-因此 20 个路由最多会产生 21 条报告：每个路由一条，加一条矩阵汇总报告。截图同样跟随这个窗口：只有「没有任何保留报告引用、且修改时间超过十分钟」的文件才会被删除，因此并发运行的截图不会被误删。
+20 个路由的矩阵最多占 21 条报告：1 条汇总和 20 条子报告。截图清理等待本进程的活动任务结束，再删除超过 10 分钟、且没有任何保留报告**或基线**引用的文件；元数据不可读时保守跳过删除。最近 100 条报告的保留窗口仍有效，长期需要的证据请另行导出。
 
 不需要 API key、云端面板、embedding 服务，也不需要自动写项目。`dsh-pilot` 作为同一 profile 的配套插件单独安装，这是因为 DSH 会阻止插件依赖里再嵌套 GitHub 仓库；如果缺少它，Shipcheck 会明确提示安装命令。
 
-Shipcheck 会为检查启动**自己的短生命周期浏览器**，并在调用结束时（无论成功还是失败）把它停掉、释放临时 profile。它不会附着、操控或停止你可能正开着的交互式 `dsh-pilot` 驾驶舱会话：检查不会打扰你正在浏览的页面，检查崩溃也不会留下浏览器。嵌套调用共用同一个浏览器——矩阵的所有路由共用一次启动，在矩阵调用结束时统一停止。
+Shipcheck 使用**自己的短生命周期浏览器池**，与交互式 Pilot 驾驶舱独立。同一 agent 会话的完整任务排队执行，不同会话可以重叠；最后一个重叠任务完成后停止池中浏览器并释放临时 profile。矩阵的各路由复用一次启动。真正的停止失败或待处理的 profile 清理会显式报错，不会宣称已全部清理；强杀宿主仍可能需要人工恢复。它不会附着或停止个人浏览器、另一个 Pilot 驾驶舱会话。
+
+## 升级与卸载
+
+从同一 GitHub 来源／tag 升级，重新加载宿主，再用 `dsh plugin --profile web list dsh-shipcheck`（或桌面安装器的当前 profile 版本）核对。卸载前等活动检查完成，再从同一 profile 执行 `dsh plugin --profile web remove dsh-shipcheck` 并重新加载；没有其他使用者时才卸载 Pilot。基线／报告／截图会保留，卸载不等于授权删除证据。
 
 ## 诚实边界
 
