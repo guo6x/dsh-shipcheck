@@ -6,6 +6,7 @@ All notable changes to dsh-shipcheck.
 
 ### Security
 
+- Enforce the exact listener authority in the panel request fence: Host port must match the real socket localPort, Origin scheme must match the HTTP/HTTPS listener, only same-origin/none Fetch-Metadata is accepted, and Host userinfo/path/query/hash is rejected. Added real-socket regressions.
 - Require application/json for every HTTP mutation before reading bodies or dispatching browser work. Reject markerless, missing-content-type and same-origin text/plain writes with 415, while preserving native JSON clients.
 
 ### Fixed

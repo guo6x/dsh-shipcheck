@@ -11,33 +11,10 @@ import { homedir } from 'node:os'
 import { mkdir } from 'node:fs/promises'
 import { buildEvidence, evaluateChecks, pageInspectionExpression, renderCheckSummary } from './checks.js'
 import { ShipcheckStore } from './store.js'
+import { isTrustedPanelRequest } from './request-trust.js'
 
 export const name = 'dsh-shipcheck'
 export const inject = ['webServer', 'tools']
-
-const LOOPBACKS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
-
-/**
- * The panel routes live on the host's webServer, so they do not inherit the
- * /api browser-trust fence. Mirror it: the caller must be loopback, Host must
- * name a loopback authority (defeats DNS rebinding), a cross-site browser
- * request is refused outright, and an attached Origin must be this listener's
- * own authority (defeats cross-site form/fetch POSTs that skip preflight).
- */
-function isTrustedPanelRequest(req) {
-  if (!LOOPBACKS.has(req.socket?.remoteAddress ?? '')) return false
-  const headers = req.headers ?? {}
-  const host = headers.host
-  if (typeof host !== 'string' || host === '') return false
-  let hostUrl
-  try { hostUrl = new URL(`http://${host}`) } catch { return false }
-  if (!LOOPBACK_HOSTS.has(hostUrl.hostname)) return false
-  if (headers['sec-fetch-site'] === 'cross-site') return false
-  const origin = headers.origin
-  if (origin === undefined) return true
-  try { return new URL(origin).host === hostUrl.host } catch { return false }
-}
 
 function dshHome() {
   return process.env.DSH_HOME ?? join(homedir(), '.dsh')
